@@ -1,0 +1,2 @@
+# Add actual official company RSS/Atom URLs via Investor relations feeds.
+# Format: TICKER|https://official-company-domain/path-to-feed
