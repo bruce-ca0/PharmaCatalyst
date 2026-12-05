@@ -64,6 +64,34 @@ def data_dir():
     if os.name=='nt': return Path(os.getenv('LOCALAPPDATA',str(Path.home())))/'BioCatalyst'
     return Path.home()/'.biocatalyst'
 
+def straddle_expiry_pnl(quote, underlying_price):
+    premium=(quote['bid']+quote['ask'])/2
+    return abs(underlying_price-quote['strike'])-premium
+
+def option_move_for_event(event, quote, today):
+    unavailable=dict(option_move='—',option_move_pct=None,option_basis='No saved option quote.')
+    if event['ticker']=='—':
+        unavailable['option_basis']='No associated ticker.'
+        return unavailable
+    if not quote or quote.get('ticker')!=event['ticker']:
+        return unavailable
+    expiry=quote.get('expiry','')
+    if event['end']<today:
+        unavailable['option_basis']='Catalyst window has passed.'
+        return unavailable
+    if expiry<max(today,event['end']):
+        unavailable['option_basis']=f'Saved quote expiry {expiry or "unknown"} does not cover the catalyst window.'
+        return unavailable
+    spot=providers.number(quote.get('spot'))
+    bid=providers.number(quote.get('bid'))
+    ask=providers.number(quote.get('ask'))
+    if spot is None or spot<=0 or bid is None or ask is None or bid<0 or ask<bid:
+        unavailable['option_basis']='Saved quote has no usable underlying price and combined bid/ask.'
+        return unavailable
+    move=50*(bid+ask)/spot
+    return dict(option_move=f'{move:.1f}% to expiry',option_move_pct=move,
+                option_basis=f"{quote.get('source','Manual')} straddle midpoint / spot; expires {expiry}; quoted {quote.get('stamp','time unavailable')}.")
+
 class Store:
     def __init__(self,folder):
         self.folder=Path(folder); self.folder.mkdir(parents=True,exist_ok=True); self.path=self.folder/'data.json'
@@ -99,7 +127,7 @@ KINDS=['PDUFA candidate','FDA advisory committee','Trial readout candidate','NDA
 
 class App(ResearchUI):
     def __init__(self,root,store):
-        self.root=root; self.store=store; self.q=queue.Queue(); self.cancel=threading.Event(); self.running=False; self.visible=[]; self.index={}; self.sort_col='start'; self.reverse=False; self.progress_total=0; self.progress_done=0
+        self.root=root; self.store=store; self.q=queue.Queue(); self.option_q=queue.Queue(); self.option_quotes_running=False; self.option_poll_id=None; self.option_start_id=None; self.option_quote_total=0; self.option_quote_completed=0; self.option_quote_failures=[]; self.cancel=threading.Event(); self.running=False; self.visible=[]; self.index={}; self.sort_col='start'; self.reverse=False; self.progress_total=0; self.progress_done=0
         root.title('BioCatalyst 2.0 | Research terminal'); root.geometry('1440x900'); root.minsize(1100,740)
         self.style=ttk.Style(root); self.style.theme_use('clam')
         bg='#edf2f7'; fg='#172b42'; root.configure(bg=bg)
@@ -113,7 +141,7 @@ class App(ResearchUI):
         self.style.configure('TEntry',padding=7,fieldbackground='white'); self.style.configure('TCombobox',padding=6,fieldbackground='white'); self.style.map('TCombobox',fieldbackground=[('readonly','#ffffff')],selectbackground=[('readonly','#ffffff')],selectforeground=[('readonly','#172b42')]); self.style.configure('Horizontal.TProgressbar',troughcolor='#dbe4ee',background='#087d80')
         root.option_add('*Toplevel.background',bg)
         self.search=tk.StringVar(); self.kind=tk.StringVar(value='All types'); self.phase=tk.StringVar(value='All phases'); self.review=tk.StringVar(value='All evidence'); self.window=tk.StringVar(value=str(store.data['settings']['days'])); self.unmapped=tk.BooleanVar(value=False); self.past=tk.BooleanVar(value=False)
-        self.build(); self.render(); self.poll_id=self.root.after(120,self.poll); self.auto_id=self.root.after(60_000,self.auto_tick); self.last_auto=dt.datetime.now(); root.protocol('WM_DELETE_WINDOW',self.close)
+        self.build(); self.render(); self.poll_id=self.root.after(120,self.poll); self.auto_id=self.root.after(60_000,self.auto_tick); self.last_auto=dt.datetime.now(); self.option_start_id=self.root.after(700,self.load_option_quotes); root.protocol('WM_DELETE_WINDOW',self.close)
         if store.load_error: messagebox.showwarning('Local storage','Previous cache could not be read; a backup was saved. '+store.load_error)
     def build(self):
         shell=tk.Frame(self.root,bg='#edf2f7'); shell.pack(fill='both',expand=True)
@@ -141,6 +169,7 @@ class App(ResearchUI):
         self.stop_btn=ttk.Button(toolbar,text='Stop',command=self.cancel.set,state='disabled'); self.stop_btn.pack(side='left',padx=3)
         ttk.Button(toolbar,text='Export CSV',command=self.export).pack(side='right',padx=3)
         ttk.Button(toolbar,text='+ Add catalyst',command=lambda:self.manual()).pack(side='right',padx=3)
+        self.option_refresh_btn=ttk.Button(toolbar,text='Refresh option moves',command=self.load_option_quotes); self.option_refresh_btn.pack(side='left',padx=3)
         self.metrics=ttk.Frame(main); self.metrics.pack(fill='x',pady=(0,12)); self.metric_labels=[]
         for label in ('VISIBLE EVENTS','COMPANIES WATCHED','REGULATORY EVENTS','UNSEEN CHANGES'):
             f=tk.Frame(self.metrics,bg='white',highlightbackground='#d8e1eb',highlightthickness=1,padx=12,pady=11); f.pack(side='left',fill='both',expand=True,padx=(0,8)); tk.Label(f,text=label,bg='white',fg='#52667c',font=('Segoe UI',9,'bold')).pack(anchor='w'); v=tk.Label(f,text='0',bg='white',fg='#142b43',font=('Segoe UI',22,'bold')); v.pack(anchor='w'); self.metric_labels.append(v)
@@ -157,10 +186,10 @@ class App(ResearchUI):
         footer=ttk.Frame(main); footer.pack(side='bottom',fill='x',pady=(6,0)); self.status=ttk.Label(footer,text='Ready. Refresh sources to retrieve live events.'); self.status.pack(side='left',fill='x',expand=True); self.bar=ttk.Progressbar(footer,length=130,mode='determinate'); self.bar.pack(side='right')
         pan=ttk.Panedwindow(main,orient='vertical'); pan.pack(fill='both',expand=True)
         table=ttk.Frame(pan); pan.add(table,weight=4)
-        self.columns=('timing','ticker','kind','phase','confidence','impact','title','company','source'); self.tree=ttk.Treeview(table,columns=self.columns,show='headings',selectmode='browse'); self.tree.grid(row=0,column=0,sticky='nsew'); table.rowconfigure(0,weight=1); table.columnconfigure(0,weight=1)
-        for col,label,width in zip(self.columns,['Date / window','Ticker','Catalyst','Phase','Evidence / status','Est. price impact','Event / asset','Company','Source'],[215,66,185,75,210,195,300,180,130]):
+        self.columns=('timing','ticker','kind','phase','confidence','impact','option_move','title','company','source'); self.tree=ttk.Treeview(table,columns=self.columns,show='headings',selectmode='browse'); self.tree.grid(row=0,column=0,sticky='nsew'); table.rowconfigure(0,weight=1); table.columnconfigure(0,weight=1)
+        for col,label,width in zip(self.columns,['Date / window','Ticker','Catalyst','Phase','Evidence / status','Historical impact','Option-implied move','Event / asset','Company','Source'],[215,66,185,75,210,175,180,300,180,130]):
             self.tree.heading(col,text=label,command=lambda c=col:self.sort(c)); self.tree.column(col,width=width,minwidth=45,stretch=col=='title')
-        sy=ttk.Scrollbar(table,orient='vertical',command=self.tree.yview); sy.grid(row=0,column=1,sticky='ns'); sx=ttk.Scrollbar(table,orient='horizontal',command=self.tree.xview); sx.grid(row=1,column=0,sticky='ew'); self.tree.configure(yscrollcommand=sy.set,xscrollcommand=sx.set,displaycolumns=self.columns[:7]); self.tree.tag_configure('odd',background='#f4f7fb'); self.tree.bind('<<TreeviewSelect>>',lambda _:self.details()); self.tree.bind('<Double-1>',lambda _:self.open_source())
+        sy=ttk.Scrollbar(table,orient='vertical',command=self.tree.yview); sy.grid(row=0,column=1,sticky='ns'); sx=ttk.Scrollbar(table,orient='horizontal',command=self.tree.xview); sx.grid(row=1,column=0,sticky='ew'); self.tree.configure(yscrollcommand=sy.set,xscrollcommand=sx.set,displaycolumns=self.columns[:8]); self.tree.tag_configure('odd',background='#f4f7fb'); self.tree.bind('<<TreeviewSelect>>',lambda _:self.details()); self.tree.bind('<Double-1>',lambda _:self.open_source())
         detail=ttk.Frame(pan,padding=(0,9)); pan.add(detail,weight=2); actions=ttk.Frame(detail); actions.pack(fill='x'); self.detail_title=ttk.Label(actions,text='Select an event to inspect the source',font=('Segoe UI',12,'bold')); self.detail_title.pack(anchor='w',pady=(0,6)); actionbar=ttk.Frame(detail); actionbar.pack(fill='x')
         for text,cmd in [('Open source',self.open_source),('Mark reviewed',lambda:self.mark('Reviewed')),('Dismiss',lambda:self.mark('Dismissed')),('Reset review',lambda:self.mark('')),('Edit / delete manual',self.edit_manual)]: ttk.Button(actionbar,text=text,command=cmd).pack(side='left',padx=(0,4))
         body=ttk.Frame(detail); body.pack(fill='both',expand=True,pady=(6,0)); self.detail=tk.Text(body,height=5,wrap='word',font=('Segoe UI',11),bg='white',fg='#17283c',relief='flat',padx=10,pady=8); sb=ttk.Scrollbar(body,command=self.detail.yview); sb.pack(side='right',fill='y'); self.detail.pack(side='left',fill='both',expand=True); self.detail.configure(state='disabled',yscrollcommand=sb.set)
@@ -176,13 +205,7 @@ class App(ResearchUI):
             impact=research.price_impact(e,history)
             ident=e['id']
             quote=self.store.data['straddles'].get(ident)
-            if (impact['impact']=='Insufficient history' and quote and quote['ticker']==e['ticker']
-                    and quote['expiry']>=max(today,e['end']) and e['end']>=today):
-                magnitude=50*(quote['bid']+quote['ask'])/quote['spot']
-                impact=dict(impact=f'{magnitude:.1f}% to expiry',impact_pct=magnitude,
-                            impact_basis=f"Saved {quote.get('source','manual')} ATM straddle midpoint divided by spot. "
-                            f"Covers all price movement through {quote['expiry']}. Quote: {quote['stamp']}. "
-                            +impact['impact_basis'])
+            option_move=option_move_for_event(e,quote,today)
             if e['start']>today and ident not in self.store.data['actual'] and ident not in self.store.data['forecasts'] and impact['impact_pct'] is not None:
                 self.store.data['forecasts'][ident]=dict(impact,asof=today)
                 new_snapshots=True
@@ -202,9 +225,9 @@ class App(ResearchUI):
                         'Guidance window' if e['start']!=e['end'] else
                         'Company-confirmed' if self.store.data['confirmed'].get(ident,{}).get('date')==e['start'] else
                         'Official date' if conf.startswith('Official') else 'Exact date · verify')
-            events.append(dict(e, **impact, schedule=schedule, option=self.quote_summary(e)))
+            events.append(dict(e, **impact, **option_move, schedule=schedule, option=self.quote_summary(e)))
         if new_snapshots: self.store.save()
-        events.sort(key=lambda e:((e['impact_pct'] if e['impact_pct'] is not None else -1) if self.sort_col == 'impact' else str(e.get(self.sort_col,'')).lower(),e['ticker'],e['title']),reverse=self.reverse); self.visible=events; self.index={}
+        events.sort(key=lambda e:((e['impact_pct'] if e['impact_pct'] is not None else -1) if self.sort_col=='impact' else (e['option_move_pct'] if e['option_move_pct'] is not None else -1) if self.sort_col=='option_move' else str(e.get(self.sort_col,'')).lower(),e['ticker'],e['title']),reverse=self.reverse); self.visible=events; self.index={}
         self.tree.delete(*self.tree.get_children())
         for i,e in enumerate(events):
             key=str(i); self.index[key]=e; state=review.get(e['id'],''); values=[e[x] for x in self.columns]; values[0]=e['timing']+' · '+e['schedule']; values[4]=state+' | '+e['confidence'] if state else e['confidence']; self.tree.insert('','end',iid=key,values=values,tags=('odd',) if i%2 else ())
@@ -214,9 +237,129 @@ class App(ResearchUI):
         self.details()
     def details(self):
         e=self.selected(); self.detail.configure(state='normal'); self.detail.delete('1.0','end'); self.detail_title.configure(text=(e['ticker']+'  |  '+e['kind']) if e else 'Select an event to inspect the source')
-        if e: self.detail.insert('1.0',f"{e['title']}\n{e['company']}  •  {e['timing']}  •  {e['confidence']}\nSchedule: {e['schedule']} {self.store.data['confirmed'].get(e['id'],{}).get('url','') if e['schedule']=='Company-confirmed' else ''}\nOptions: {e['option']}\nEstimated price impact: {e['impact']}  •  {e['impact_basis']}\nDate bounds: {e['start']} to {e['end']}  |  Retrieved: {e['checked']}\nSource: {e['url']}\n\n{e['evidence']}")
+        if e: self.detail.insert('1.0',f"{e['title']}\n{e['company']}  •  {e['timing']}  •  {e['confidence']}\nSchedule: {e['schedule']} {self.store.data['confirmed'].get(e['id'],{}).get('url','') if e['schedule']=='Company-confirmed' else ''}\nOptions: {e['option']}\nHistorical price impact: {e['impact']}  •  {e['impact_basis']}\nOption-implied move: {e['option_move']}  •  {e['option_basis']}\nDate bounds: {e['start']} to {e['end']}  |  Retrieved: {e['checked']}\nSource: {e['url']}\n\n{e['evidence']}")
         elif not self.visible: self.detail.insert('1.0','No events match the current filters. Refresh public sources, broaden filters, enable unmapped FDA notices, or add a catalyst manually. No sample events are presented as live data.')
         self.detail.configure(state='disabled')
+
+    def lookup_option_quote(self,ticker,end,provider,port,token='',sandbox=True):
+        if provider=='Yahoo Finance': return providers.yahoo_quote(ticker,end)
+        if provider=='IBKR': return providers.ibkr_quote(ticker,end,port)
+        if provider=='Tradier': return option_data.lookup(ticker,end,token,sandbox)
+        raise ValueError('Unsupported option quote provider: '+provider)
+
+    def load_option_quotes(self):
+        if self.option_start_id:
+            self.root.after_cancel(self.option_start_id)
+        self.option_start_id=None
+        if self.option_quotes_running: return
+        if self.running:
+            self.status.configure(text='Refresh option moves after the source refresh finishes.')
+            return
+        today=src.today()
+        horizon=(today+dt.timedelta(days=int(self.window.get()))).isoformat()
+        eligible={}
+        manual_quotes=0
+        for event in self.store.all_events():
+            if (event['ticker']=='—' or event['end']<today.isoformat() or event['start']>horizon):
+                continue
+            existing=self.store.data['straddles'].get(event['id'])
+            if existing and str(existing.get('source','Manual')).lower().startswith('manual'):
+                manual_quotes+=1
+                continue
+            eligible.setdefault((event['ticker'],event['end']),{})[event['id']]=existing
+        if not eligible:
+            message=('No upcoming mapped catalysts in the cached calendar; refresh sources first.'
+                     if not manual_quotes else 'No online option quotes to refresh; manual quotes are preserved.')
+            self.status.configure(text=message)
+            return
+
+        provider=self.store.data['settings']['provider']
+        token=''
+        sandbox=True
+        if provider=='Yahoo Finance':
+            from importlib.util import find_spec
+            if find_spec('yfinance') is None:
+                self.status.configure(text='Option refresh unavailable: Yahoo support is not installed. Install it in an Option quote window or choose another provider in Settings.')
+                return
+        elif provider=='Tradier':
+            token=os.getenv('TRADIER_SANDBOX_TOKEN','').strip()
+            if not token:
+                token=os.getenv('TRADIER_TOKEN','').strip()
+                sandbox=False
+            if not token:
+                self.status.configure(text='Option refresh unavailable: set TRADIER_SANDBOX_TOKEN or TRADIER_TOKEN, or choose another provider in Settings.')
+                return
+        port=self.store.data['settings']['ib_port']
+        targets=list(eligible.items())
+        self.option_quotes_running=True
+        self.option_quote_total=len(targets)
+        self.option_quote_completed=0
+        self.option_quote_skipped=0
+        self.option_quote_failures=[]
+        self.option_refresh_btn.configure(state='disabled')
+        self.status.configure(text=f'Retrieving option quotes in background: 0/{len(targets)} catalyst dates.')
+
+        def worker():
+            for (ticker,end),previous_quotes in targets:
+                try:
+                    quote=self.lookup_option_quote(ticker,end,provider,port,token,sandbox)
+                except Exception as exc:
+                    self.option_q.put(('error',ticker,str(exc)))
+                else:
+                    self.option_q.put(('quote',ticker,end,previous_quotes,quote))
+            self.option_q.put(('done',))
+
+        threading.Thread(target=worker,daemon=True).start()
+        self.option_poll_id=self.root.after(150,self.poll_option_quotes)
+
+    def poll_option_quotes(self):
+        changed=False
+        finished=False
+        schedules={event['id']:(event['ticker'],event['end']) for event in self.store.all_events()}
+        saved_quotes=self.store.data['straddles']
+        while True:
+            try: result=self.option_q.get_nowait()
+            except queue.Empty: break
+            if result[0]=='quote':
+                _,ticker,end,previous_quotes,quote=result
+                updated=False
+                for ident,previous in previous_quotes.items():
+                    if schedules.get(ident)==(ticker,end) and saved_quotes.get(ident) is previous:
+                        saved_quotes[ident]=quote
+                        updated=True
+                changed=changed or updated
+                if not updated:
+                    self.option_quote_skipped+=1
+                self.option_quote_completed+=1
+            elif result[0]=='error':
+                _,ticker,error=result
+                self.option_quote_failures.append((ticker,error))
+                self.option_quote_completed+=1
+            elif result[0]=='done':
+                finished=True
+        save_error=''
+        if changed:
+            try: self.store.save()
+            except Exception as exc: save_error=str(exc)
+            self.render()
+        if finished:
+            self.option_quotes_running=False
+            self.option_refresh_btn.configure(state='normal')
+            successes=self.option_quote_completed-len(self.option_quote_failures)-self.option_quote_skipped
+            message=f'Option refresh finished: {successes}/{self.option_quote_total} catalyst dates updated.'
+            if self.option_quote_skipped:
+                message+=f' {self.option_quote_skipped} skipped after a catalyst or quote changed.'
+            if self.option_quote_failures:
+                ticker,error=self.option_quote_failures[0]
+                message+=f' {len(self.option_quote_failures)} failed; first error for {ticker}: {error}'
+            if save_error:
+                message+=' Quotes could not be saved: '+save_error
+            self.status.configure(text=message)
+            self.option_poll_id=None
+            return
+        self.status.configure(text=f'Retrieving option quotes in background: {self.option_quote_completed}/{self.option_quote_total} catalyst dates.')
+        self.option_poll_id=self.root.after(150,self.poll_option_quotes)
+
     def verify_date(self):
         e=self.selected()
         if not e or e['start']!=e['end'] or e['kind']=='Trial primary completion':
@@ -231,15 +374,24 @@ class App(ResearchUI):
     def option_quote(self):
         e=self.selected()
         if not e or e['ticker']=='—': return messagebox.showinfo('Option quote','Select a mapped catalyst.')
-        w,p=self.research_window('Option quote · '+e['ticker'],'740x460')
-        ttk.Label(p,text='Fetch the nearest-strike call and put at the first expiry strictly after '+e['end']+'.').pack(anchor='w')
+        w,p=self.research_window('Option quote · '+e['ticker'],'900x720')
+        w.minsize(780,620)
+        ttk.Label(p,text='ATM straddle snapshot · first expiry strictly after '+e['end'],
+                  foreground='#536b83').pack(anchor='w',pady=(0,12))
         provider=self.store.data['settings']['provider']
-        ttk.Label(p,text='Source: '+provider+' (change in Settings)').pack(anchor='w')
-        auth=ttk.Frame(p)
-        if provider=='Tradier': auth.pack(anchor='w')
+        source_card=tk.Frame(p,bg='white',highlightbackground='#d6e0ec',highlightthickness=1,padx=14,pady=10)
+        source_card.pack(fill='x',pady=(0,10))
+        tk.Label(source_card,text='QUOTE SOURCE',bg='white',fg='#667d91',
+                 font=('Segoe UI',9,'bold')).pack(anchor='w')
+        tk.Label(source_card,text=provider+'  ·  change provider in Settings',bg='white',fg='#172b42',
+                 font=('Segoe UI',11,'bold')).pack(anchor='w',pady=(2,0))
+        auth=ttk.Frame(source_card)
+        if provider=='Tradier': auth.pack(anchor='w',fill='x',pady=(8,0))
         env=tk.StringVar(value=getattr(self,'quote_env','Sandbox'))
-        ttk.Combobox(auth,textvariable=env,values=('Sandbox','Production'),state='readonly').pack(anchor='w',pady=8)
-        ttk.Label(auth,text='Tradier API token for the selected environment (kept in memory for this session)').pack(anchor='w')
+        if provider=='Tradier':
+            ttk.Label(auth,text='Environment').grid(row=0,column=0,sticky='w',padx=(0,8))
+            ttk.Combobox(auth,textvariable=env,values=('Sandbox','Production'),state='readonly',width=14).grid(row=0,column=1,sticky='w')
+            ttk.Label(auth,text='API token (kept in memory for this session)').grid(row=1,column=0,columnspan=2,sticky='w',pady=(6,0))
         credentials=getattr(self,'quote_tokens',{})
         token=tk.StringVar()
         def select_token(*_):
@@ -247,10 +399,116 @@ class App(ResearchUI):
             token.set(credentials.get(env.get(),os.getenv(key,'')))
         env.trace_add('write',select_token)
         select_token()
-        ttk.Entry(auth,textvariable=token,show='*',width=52).pack(anchor='w',pady=6)
+        if provider=='Tradier':
+            ttk.Entry(auth,textvariable=token,show='*',width=42).grid(row=1,column=2,sticky='ew',padx=(8,0),pady=(6,0))
+            auth.columnconfigure(2,weight=1)
         status=tk.StringVar()
-        if provider=='Yahoo Finance': self.yahoo_setup(p,w,status)
-        preview=tk.StringVar(value=self.quote_summary(e))
+        if provider=='Yahoo Finance': self.yahoo_setup(source_card,w,status)
+        actions=ttk.Frame(p)
+        actions.pack(fill='x',pady=(0,8))
+        button=ttk.Button(actions,text='Fetch / refresh quote',style='Accent.TButton')
+        button.pack(side='left')
+        ttk.Button(actions,text='Enter manually',command=lambda:(w.destroy(),self.manual_option(e))).pack(side='right')
+        ttk.Label(p,textvariable=status,wraplength=820).pack(anchor='w',pady=(0,8))
+
+        metrics=ttk.Frame(p)
+        metrics.pack(fill='x',pady=(0,10))
+        metric_values={name:tk.StringVar(value='—') for name in ('Underlying','ATM strike','Expiry','Straddle mid')}
+        for column,(name,value) in enumerate(metric_values.items()):
+            metrics.columnconfigure(column,weight=1,uniform='quote-metric')
+            card=tk.Frame(metrics,bg='white',highlightbackground='#d6e0ec',highlightthickness=1,padx=12,pady=10)
+            card.grid(row=0,column=column,sticky='ew',padx=(0 if column==0 else 5,0 if column==3 else 5))
+            tk.Label(card,text=name.upper(),bg='white',fg='#667d91',
+                     font=('Segoe UI',8,'bold')).pack(anchor='w')
+            tk.Label(card,textvariable=value,bg='white',fg='#172b42',
+                     font=('Segoe UI',13,'bold')).pack(anchor='w',pady=(3,0))
+
+        preview=tk.StringVar()
+        details=tk.Label(p,textvariable=preview,bg='#edf2f7',fg='#536b83',
+                        font=('Segoe UI',9),wraplength=820,justify='left')
+        details.pack(fill='x',anchor='w',pady=(0,8))
+        chart_card=tk.Frame(p,bg='white',highlightbackground='#d6e0ec',highlightthickness=1,padx=12,pady=10)
+        chart_card.pack(fill='both',expand=True)
+        chart_head=tk.Frame(chart_card,bg='white')
+        chart_head.pack(fill='x',pady=(0,6))
+        tk.Label(chart_head,text='EXPIRATION PAYOFF',bg='white',fg='#172b42',
+                 font=('Segoe UI',10,'bold')).pack(side='left')
+        tk.Label(chart_head,text='Long ATM straddle · $ / share',bg='white',fg='#667d91',
+                 font=('Segoe UI',9)).pack(side='right')
+        chart=tk.Canvas(chart_card,bg='white',height=230,highlightthickness=0)
+        chart.pack(fill='both',expand=True)
+        chart_quote=[None]
+        def draw_chart(_event=None):
+            chart.delete('all')
+            width,height=chart.winfo_width(),chart.winfo_height()
+            if width<240 or height<140: return
+            q=chart_quote[0]
+            if not q:
+                chart.create_text(width/2,height/2,text='Fetch a quote to see the estimated expiry payoff.',
+                                  fill='#71859a',font=('Segoe UI',10))
+                return
+            spot,strike=q['spot'],q['strike']
+            premium=(q['bid']+q['ask'])/2
+            x_min=max(0,min(spot*.82,strike-premium*1.25))
+            x_max=max(spot*1.18,strike+premium*1.25)
+            if x_max<=x_min: return
+            left,right,top,bottom=62,width-18,18,height-42
+            plot_w,plot_h=right-left,bottom-top
+            def pnl(price): return straddle_expiry_pnl(q,price)
+            values=[pnl(x_min+(x_max-x_min)*i/100) for i in range(101)]
+            y_min=min(values+[0,-premium])*1.12
+            y_max=max(values+[0])*1.12
+            if y_max-y_min<0.01: y_max,y_min=1,-1
+            def px(price): return left+(price-x_min)/(x_max-x_min)*plot_w
+            def py(value): return bottom-(value-y_min)/(y_max-y_min)*plot_h
+            for i in range(5):
+                y=y_min+(y_max-y_min)*i/4
+                y_pos=py(y)
+                chart.create_line(left,y_pos,right,y_pos,fill='#e8edf2')
+                chart.create_text(left-8,y_pos,text=f'{y:,.0f}',anchor='e',fill='#71859a',font=('Segoe UI',8))
+            for i in range(5):
+                price=x_min+(x_max-x_min)*i/4
+                x_pos=px(price)
+                chart.create_line(x_pos,top,x_pos,bottom,fill='#f0f3f6')
+                chart.create_text(x_pos,bottom+14,text=f'${price:,.0f}',anchor='n',fill='#71859a',font=('Segoe UI',8))
+            zero=py(0)
+            chart.create_line(left,zero,right,zero,fill='#8292a3',dash=(4,3))
+            for breakeven in (strike-premium,strike+premium):
+                if x_min<=breakeven<=x_max:
+                    x_pos=px(breakeven)
+                    chart.create_line(x_pos,top,x_pos,bottom,fill='#aab7c4',dash=(2,3))
+                    chart.create_text(x_pos,top+2,text=f'BE ${breakeven:,.2f}',anchor='n',
+                                      fill='#71859a',font=('Segoe UI',7))
+            for i in range(100):
+                x1=x_min+(x_max-x_min)*i/100
+                x2=x_min+(x_max-x_min)*(i+1)/100
+                y1,y2=pnl(x1),pnl(x2)
+                color='#087d80' if (y1+y2)/2>=0 else '#c45d5d'
+                chart.create_line(px(x1),py(y1),px(x2),py(y2),fill=color,width=3)
+            chart.create_oval(px(strike)-4,py(-premium)-4,px(strike)+4,py(-premium)+4,
+                              fill='#c45d5d',outline='white',width=1)
+            chart.create_text((left+right)/2,height-4,text='Underlying price at expiry',
+                              anchor='s',fill='#536b83',font=('Segoe UI',8))
+        chart.bind('<Configure>',draw_chart)
+        quote_note=tk.StringVar(value='Illustrative expiry value only; excludes fees and does not predict catalyst-day returns.')
+        ttk.Label(p,textvariable=quote_note,foreground='#71859a').pack(anchor='w',pady=(6,8))
+
+        def update_quote():
+            q=self.store.data['straddles'].get(e['id'])
+            if q and q.get('ticker')==e['ticker']:
+                metric_values['Underlying'].set(f"${q['spot']:,.2f}")
+                metric_values['ATM strike'].set(f"${q['strike']:,.2f}")
+                metric_values['Expiry'].set(q['expiry'])
+                metric_values['Straddle mid'].set(f"${(q['bid']+q['ask'])/2:,.2f}")
+                preview.set(self.quote_summary(e))
+                chart_quote[0]=q
+            else:
+                for value in metric_values.values(): value.set('—')
+                preview.set('No saved quote yet. Fetch a quote or enter one manually.')
+                chart_quote[0]=None
+            draw_chart()
+        update_quote()
+
         def fetch():
             secret=token.get().strip()
             if provider=='Tradier' and not secret:
@@ -264,17 +522,12 @@ class App(ResearchUI):
                 self.store.data['straddles'][e['id']]=q
                 self.store.save()
                 self.render()
-                preview.set(self.quote_summary(e))
+                update_quote()
             def lookup():
-                if provider=='Yahoo Finance': return providers.yahoo_quote(e['ticker'],e['end'])
-                if provider=='IBKR': return providers.ibkr_quote(e['ticker'],e['end'],self.store.data['settings']['ib_port'])
-                return option_data.lookup(e['ticker'],e['end'],secret,mode=='Sandbox')
+                return self.lookup_option_quote(e['ticker'],e['end'],provider,
+                                                self.store.data['settings']['ib_port'],secret,mode=='Sandbox')
             self.research_job(w,button,status,lookup,done)
-        button=ttk.Button(p,text='Fetch online quote',command=fetch,style='Accent.TButton')
-        button.pack(anchor='w',pady=6)
-        ttk.Label(p,textvariable=status,wraplength=650).pack(anchor='w')
-        ttk.Label(p,textvariable=preview,wraplength=650).pack(anchor='w',pady=12)
-        ttk.Button(p,text='Enter manually',command=lambda:(w.destroy(),self.manual_option(e))).pack(anchor='w')
+        button.configure(command=fetch)
 
     def manual_option(self,e):
         raw=simpledialog.askstring('ATM straddle · '+e['ticker'],
@@ -381,7 +634,7 @@ class App(ResearchUI):
         if not self.visible: messagebox.showinfo('Export','There are no visible events to export.'); return
         path=filedialog.asksaveasfilename(defaultextension='.csv',filetypes=[('CSV','*.csv')],initialfile='biocatalyst_events.csv')
         if not path: return
-        cols=['ticker','company','kind','title','phase','timing','start','end','confidence','review','source','url','evidence','checked','impact','impact_pct','impact_basis','schedule','option']
+        cols=['ticker','company','kind','title','phase','timing','start','end','confidence','review','source','url','evidence','checked','impact','impact_pct','impact_basis','option_move','option_move_pct','option_basis','schedule','option']
         try:
             with open(path,'w',encoding='utf-8-sig',newline='') as f:
                 writer=csv.DictWriter(f,fieldnames=cols,extrasaction='ignore'); writer.writeheader()
@@ -445,7 +698,10 @@ class App(ResearchUI):
         self.auto_id=self.root.after(60_000,self.auto_tick)
     def close(self):
         if self.running and not messagebox.askyesno('Refresh running','Stop refresh and exit? Completed source jobs are already saved.'): return
-        self.cancel.set(); self.root.after_cancel(self.poll_id); self.root.after_cancel(self.auto_id); self.root.destroy()
+        self.cancel.set(); self.root.after_cancel(self.poll_id); self.root.after_cancel(self.auto_id)
+        if self.option_start_id: self.root.after_cancel(self.option_start_id)
+        if self.option_poll_id: self.root.after_cancel(self.option_poll_id)
+        self.root.destroy()
 
 if __name__=='__main__':
     root=tk.Tk(); App(root,Store(data_dir())); root.mainloop()

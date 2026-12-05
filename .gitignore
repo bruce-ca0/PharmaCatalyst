@@ -4,3 +4,4 @@ __pycache__/
 .dev-data/
 data.json
 ibkr_market.csv
+*.checkpoint.json

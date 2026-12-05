@@ -4,6 +4,7 @@ from html.parser import HTMLParser
 
 CT = 'https://clinicaltrials.gov/api/v2/studies'
 FDA = 'https://www.fda.gov/advisory-committees/advisory-committee-calendar'
+FDA_CALENDAR_JSON = 'https://www.fda.gov/datatables-json/advisory-committee-calendar-json'
 SEC = 'https://www.sec.gov'
 MONTH = r'January|February|March|April|May|June|July|August|September|October|November|December|Jan\.?|Feb\.?|Mar\.?|Apr\.?|Jun\.?|Jul\.?|Aug\.?|Sep\.?|Sept\.?|Oct\.?|Nov\.?|Dec\.?'
 DATE_RE = re.compile(r'\b(?:'+MONTH+r')\s+\d{1,2}(?:st|nd|rd|th)?,?\s+20\d{2}\b', re.I)
@@ -52,7 +53,8 @@ class Client:
             if not self.email or '@' not in self.email: raise ValueError('Set an SEC contact email first.')
             time.sleep(max(0,0.35-(time.monotonic()-self.sec_last))); self.sec_last=time.monotonic()
         headers={'User-Agent':('BioCatalyst research '+self.email if sec else 'BioCatalyst/1.0 (public research desktop client)'), 'Accept':'application/json' if as_json else 'text/html, */*'}
-        for attempt in range(2):
+        attempts=4
+        for attempt in range(attempts):
             try:
                 with urllib.request.urlopen(urllib.request.Request(url,headers=headers),timeout=18) as response:
                     raw=response.read(25_000_001)
@@ -60,7 +62,16 @@ class Client:
                     result=raw.decode('utf-8',errors='replace')
                     return json.loads(result) if as_json else result
             except urllib.error.HTTPError as e:
-                if attempt==0 and e.code in (429,500,502,503,504): time.sleep(3); continue
+                if attempt<attempts-1 and e.code in (429,500,502,503,504):
+                    time.sleep(min(30,3*(2**attempt))); continue
+                raise
+            except json.JSONDecodeError as e:
+                if attempt<attempts-1:
+                    time.sleep(attempt+1); continue
+                raise ValueError(f'Invalid JSON response from {host} at {url} after {attempts} attempts.') from e
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                if attempt<attempts-1:
+                    time.sleep(attempt+1); continue
                 raise
 
 def normalize(s): return ' '.join(re.findall(r'[a-z0-9]+',s.lower()))
@@ -109,37 +120,47 @@ class Plain(HTMLParser):
 def plain(s):
     p=Plain(); p.feed(s); return p.plain()
 
-class FDAParser(HTMLParser):
-    def __init__(self): super().__init__(convert_charrefs=True); self.rows=[]; self.row=None; self.cell=None
-    def handle_starttag(self,tag,attrs):
-        if tag=='tr': self.row=[]
-        if tag=='td' and self.row is not None: self.cell={'text':'','links':[]}
-        if tag=='a' and self.cell is not None:
-            link=dict(attrs).get('href','')
-            if link: self.cell['links'].append(link)
-    def handle_data(self,data):
-        if self.cell is not None: self.cell['text']+=' '+data
-    def handle_endtag(self,tag):
-        if tag=='td' and self.cell is not None and self.row is not None:
-            self.cell['text']=' '.join(self.cell['text'].split()); self.row.append(self.cell); self.cell=None
-        if tag=='tr' and self.row is not None:
-            if self.row: self.rows.append(self.row)
-            self.row=None
+class FDAMeetingTitle(Plain):
+    def __init__(self):
+        super().__init__()
+        self.href = ''
+
+    def handle_starttag(self, tag, attrs):
+        super().handle_starttag(tag, attrs)
+        if tag == 'a' and not self.href:
+            self.href = dict(attrs).get('href') or ''
 
 def fda_events(client,companies,end,stop):
-    p=FDAParser(); raw=client.get(FDA); p.feed(raw); out=[]
-    if not p.rows and 'Start Date' not in raw: raise ValueError('FDA calendar layout unavailable or changed')
-    for row in p.rows:
+    rows = client.get(FDA_CALENDAR_JSON, as_json=True)
+    if not isinstance(rows, list):
+        raise ValueError('Expected the FDA calendar to return a list of meetings.')
+    fields = ('field_start_date', 'field_end_date', 'title', 'field_contributing_office', 'field_center')
+    out = []
+    has_dated_meetings = False
+    start = today()
+    for row in rows:
         if stop(): raise InterruptedError()
-        if len(row)<3: continue
-        m=re.search(r'\d{1,2}/\d{1,2}/20\d{2}',row[0]['text'])
-        if not m: continue
-        date=interval(m.group())[0]
-        if not today()<=date<=end: continue
-        title=row[2]['text']; desc=' '.join(c['text'] for c in row)
+        if not isinstance(row, dict) or not all(isinstance(row.get(key), str) for key in fields):
+            raise ValueError('The FDA calendar returned missing or invalid meeting fields.')
+        start_text = row['field_start_date'].strip()
+        if not start_text:
+            continue
+        date = dt.datetime.strptime(start_text.split()[0], '%m/%d/%Y').date()
+        has_dated_meetings = True
+        if not start <= date <= end:
+            continue
+        meeting = FDAMeetingTitle()
+        meeting.feed(row['title'])
+        meeting.close()
+        title = meeting.plain()
+        if not title:
+            raise ValueError('The FDA calendar returned a meeting without a title.')
+        desc = ' '.join(title if key == 'title' else row[key] for key in fields)
         if not re.search(r'drug|biologic|vaccine|pharmac|oncolog|therap|blood|cellular|CDER|CBER',desc,re.I): continue
-        url=urllib.parse.urljoin(FDA,row[2]['links'][0]) if row[2]['links'] else FDA
-        if urllib.parse.urlparse(url).hostname not in ('www.fda.gov','fda.gov'): url=FDA
+        url = urllib.parse.urljoin(FDA, meeting.href)
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != 'https' or parsed.hostname not in ('www.fda.gov', 'fda.gov'):
+            url = FDA
         note=''
         if url!=FDA:
             try: note=plain(client.get(url))
@@ -149,6 +170,8 @@ def fda_events(client,companies,end,stop):
         for c in related or [{'ticker':'—','name':'Sponsor not mapped'}]:
             key=f'FDA:{c["ticker"]}:{url}:{date.isoformat()}:{title}'
             out.append(event(c['ticker'],c['name'],'FDA advisory committee',title,'',date.isoformat(),'Official schedule' if c['ticker']=='—' else 'Official date / verify sponsor','FDA',url,desc+'\n'+(note[:16000] if note else '')+'\nSponsor mapping is a text match, not verified attribution.',key))
+    if rows and not has_dated_meetings:
+        raise ValueError('The FDA calendar returned meeting rows without any dates.')
     return out
 
 # Conservative extraction: require an explicit prospective term close to a date;
