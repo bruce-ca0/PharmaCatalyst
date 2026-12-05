@@ -57,9 +57,16 @@ def archive_snapshot(data,key,events):
     for ident,e in new.items():
         h=history.setdefault(ident,dict(event=e,first_seen=now,last_seen=now,active=True,versions=[]))
         prior=h['event']
+        if ident not in old and not h['versions']:
+            matches=[v for k,v in old.items() if k not in new and
+                     (v['ticker'],v['kind'],v['title'])==(e['ticker'],e['kind'],e['title'])]
+            if len(matches)==1: prior=matches[0]
         if (prior['start'],prior['end'])!=(e['start'],e['end']):
             h['versions'].append(dict(event=prior,observed=now))
-            changes.append(dict(time=now,ticker=e['ticker'],title=e['title'],old=prior['timing'],new=e['timing'],type='Date changed',id=ident))
+            signature=[e['ticker'],impact_kind(e['kind']),src.normalize(e['title']),prior['start'],prior['end'],e['start'],e['end']]
+            duplicate=any(x.get('signature')==signature and x['time'][:10]==now[:10] for x in reversed(changes))
+            if not duplicate:
+                changes.append(dict(time=now,ticker=e['ticker'],title=e['title'],old=prior['timing'],new=e['timing'],type='Date changed',id=ident,signature=signature,source=e['url']))
             data['review'].pop(ident,None)
         elif not h['active']:
             changes.append(dict(time=now,ticker=e['ticker'],title=e['title'],old='Not in snapshot',new=e['timing'],type='Reappeared',id=ident))
@@ -127,9 +134,13 @@ def historical_rows(path):
             except Exception as ex: raise ValueError(f'Row {i}: {ex}') from ex
     return rows
 
-def event_returns(prices,ticker,date):
+def event_returns(prices,ticker,date,session="unknown"):
     """Close before actual announcement vs first close strictly after, and 5th subsequent close."""
     dates=sorted(prices.get(ticker,{})); before=[x for x in dates if x<date]; after=[x for x in dates if x>date]
+    if date in dates and session in ('premarket','intraday'):
+        after.insert(0,date)
+    elif date in dates and session == 'afterhours':
+        before.append(date)
     if not before or not after: return None
     pre=before[-1]; base=prices[ticker][pre]; first=after[0]; fifth=after[4] if len(after)>=5 else None
     # Require reasonably close observations to avoid misleading gaps.
@@ -161,13 +172,6 @@ def ir_events(client,company,url,end,stop):
             e['id']='IR:'+e['id'][4:]; e['source']='Company IR feed'; e['evidence']=e['evidence'].replace('Filing date:', 'Feed publication:').replace('in the filing','in the original announcement'); out[e['id']]=e
     return list(out.values())
 
-# Illustrative stress sizes in percent, used only when comparable history is sparse.
-SCENARIO_MOVES = {
-    'pdufa': 25, 'fda advisory committee': 20, 'trial readout': 20,
-    'nda/bla submission': 10, 'conference presentation': 5,
-    'trial primary completion': 3, 'other regulatory milestone': 10, 'other': 5,
-}
-
 def impact_kind(kind):
     return kind.lower().removesuffix(' candidate').removesuffix(' date')
 
@@ -178,10 +182,10 @@ def impact_history(data):
         if not event or event['ticker'] == '—':
             continue
         ticker, day = event['ticker'], actual['date']
-        movement = event_returns(data['prices'], ticker, day)
+        movement = event_returns(data['prices'], ticker, day, actual.get('session','unknown'))
         if movement and math.isfinite(movement['r1']):
             key = (ticker, impact_kind(event['kind']))
-            groups.setdefault(key, {})[day] = (movement['first'], abs(movement['r1']))
+            groups.setdefault(key, {})[day] = (movement, event['title'], actual.get('source',''), actual.get('session','unknown'), ident)
     return groups
 
 def price_impact(event, groups):
@@ -190,17 +194,22 @@ def price_impact(event, groups):
     if ticker == '—':
         return dict(impact='Unmapped', impact_pct=None, impact_basis='No associated ticker.')
     cutoff = min(event['start'], src.today().isoformat())
-    moves = [move for close, move in groups.get((ticker, kind), {}).values() if close < cutoff]
+    samples = [(day, result, title, url, session) for day,(result,title,url,session,ident) in
+               sorted(groups.get((ticker,kind), {}).items())
+               if result['first'] < cutoff and ident != event['id']]
+    moves = [abs(result['r1']) for _,result,_,_,_ in samples]
     if len(moves) >= 3:
         size = median(moves)
-        label = f'{size:.1f}% historical'
+        label = f'{size:.1f}% historical · {len(moves)} dates'
         basis = (f'Median absolute move across {len(moves)} earlier announcement dates for {ticker} '
-                 'and this catalyst type. Compares the last imported close before each date with '
-                 'the first close after it. Other news may contribute. Direction is unknown.')
+                 'and this catalyst type. Uses the recorded announcement session to select '
+                 'closing prices. Other news may contribute. Direction is unknown.')
     else:
-        size = SCENARIO_MOVES.get(kind, 5)
-        label = f'±{size}% scenario'
-        basis = (f'Illustrative move of {size}% up or down around the announcement. '
-                 f'Preset for {kind}, with {len(moves)} comparable historical dates available. '
-                 'This assumption has no assigned probability or market calibration.')
+        size = None
+        label = 'Insufficient history'
+        basis = (f'{len(moves)} of 3 required comparable dates for {ticker}. In Catalyst archive, '
+                 'record actual announcements and load closing prices through Company research.')
+    for day,result,title,url,session in samples:
+        basis += (f"\n{day} ({session}) · {title} · {result['r1']:+.2f}% "
+                  f"({result['pre']} to {result['first']}) {url}")
     return dict(impact=label, impact_pct=size, impact_basis=basis)

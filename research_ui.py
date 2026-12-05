@@ -1,11 +1,17 @@
 """Research workspaces for BioCatalyst; all network work runs off the Tk thread."""
 import datetime as dt
 import csv, queue, threading, webbrowser
+import providers
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
 import research as r
 import sources as src
 
+
+def forecast_label(data,ident,actual):
+    f=data['forecasts'].get(ident)
+    if not f or (actual and f['asof']>=actual['date']): return '—'
+    return f"{f['impact']} ({f['asof']})"
 
 def fmt(value, suffix=''):
     return '—' if value is None else f'{value:,.2f}{suffix}'
@@ -40,6 +46,29 @@ class ResearchUI:
             else: status.set('Request failed: '+value)
         self.root.after(150,poll)
 
+    def yahoo_setup(self,parent,w,status):
+        import importlib.util
+        if importlib.util.find_spec('yfinance') is not None: return
+        button=ttk.Button(parent,text='Install Yahoo support')
+        button.configure(command=lambda:self.research_job(w,button,status,providers.install_yahoo,
+                         lambda version:button.pack_forget()))
+        button.pack(anchor='w',pady=4)
+        status.set('Yahoo support is missing from the Python installation running BioCatalyst.')
+
+    def sec_contact(self,w):
+        settings=self.store.data['settings']
+        while True:
+            email=settings.get('email','').strip()
+            if '@' in email and not any(c.isspace() for c in email): return email
+            email=simpledialog.askstring('SEC data access','Contact email for SEC requests (saved on this computer):',parent=w)
+            if email is None: return None
+            email=email.strip()
+            if '@' in email and not any(c.isspace() for c in email):
+                settings['email']=email
+                self.store.save()
+                return email
+            messagebox.showerror('SEC contact','Enter a valid contact email.',parent=w)
+
     def discovery(self):
         w,p=self.research_window('Company discovery')
         ttk.Label(p,text='Search the SEC exchange directory. Name-based biotech screening is a starting point, not an industry classification.').pack(anchor='w')
@@ -59,7 +88,9 @@ class ResearchUI:
             count.configure(text=f'{len(records):,} matches • {len(watch)} companies watched')
         def loaded(data): self.store.data['directory']=data; self.store.save(); render()
         def fetch():
-            email=self.store.data['settings']['email']; self.research_job(w,load,status,lambda:r.discover(src.Client(email)),loaded)
+            email=self.sec_contact(w)
+            if not email: return
+            self.research_job(w,load,status,lambda:r.discover(src.Client(email)),loaded)
         load.configure(command=fetch)
         footer=ttk.Frame(p); footer.pack(fill='x',pady=8); count=ttk.Label(footer); count.pack(side='left')
         def add():
@@ -84,15 +115,29 @@ class ResearchUI:
         selected=self.selected(); ticker=tk.StringVar(value=selected['ticker'] if selected and selected['ticker'] in choices else choices[0] if choices else '')
         bar=ttk.Frame(p); bar.pack(fill='x',pady=(0,12)); ttk.Label(bar,text='Ticker').pack(side='left'); ttk.Combobox(bar,textvariable=ticker,values=choices,width=15).pack(side='left',padx=8)
         load=ttk.Button(bar,text='Fetch SEC financials',style='Accent.TButton'); load.pack(side='left',padx=5)
-        status=tk.StringVar(value='Financial data require a SEC contact email. Market inputs are imported separately.')
+        status=tk.StringVar(value='Select a ticker and fetch prices or SEC financials.')
         body=ttk.Frame(p); body.pack(fill='both',expand=True); text=tk.Text(body,wrap='word',font=('Segoe UI',11),relief='flat',bg='white',fg='#172b42',padx=18,pady=16); scroll=ttk.Scrollbar(body,command=text.yview); scroll.pack(side='right',fill='y'); text.pack(side='left',fill='both',expand=True); text.configure(yscrollcommand=scroll.set)
         def render(*_):
             t=ticker.get().strip().upper(); f=self.store.data['financials'].get(t,{}); m=self.store.data['market'].get(t,{}); stats=r.market_stats(m,f)
             cash=f.get('cash') or {}; flow=f.get('flow') or {}; shares=f.get('shares') or {}
             lines=[f'{t}  /  FINANCIAL PROFILE','',f"Cash and equivalents: {millions(cash.get('val'))}  |  as of {cash.get('end','—')}",f"Annual operating cash flow: {millions(flow.get('val'))}  |  {flow.get('start','—')} to {flow.get('end','—')}",f"Illustrative cash runway: {fmt(f.get('runway'),' months')}",f"Common shares outstanding: {fmt(shares.get('val'))}  |  as of {shares.get('end','—')}",f"SEC retrieved: {f.get('checked','—')}",f"Source: {f.get('url','Not retrieved')}",'','MARKET SNAPSHOT',f"USD share price: {fmt(m.get('price'))}",f"Approx. market cap (price × reported shares): {millions(stats['cap'])}",f"Imported public float (shares): {fmt(m.get('float_shares'))}",f"Annualized implied volatility: {fmt(m.get('iv_pct'),'%')}",f"Option expiry / strike: {m.get('expiry') or '—'} / {fmt(m.get('strike'))}",f"ATM call / put premium: {fmt(m.get('atm_call'))} / {fmt(m.get('atm_put'))}",f"Straddle cost / underlying: {fmt(stats['straddle_move'],'%')}",f"IV × sqrt(days/365): {fmt(stats['iv_move'],'%')}",f"Quote date / source: {m.get('as_of','—')} / {m.get('source','—')}",'','NOTES','Cash runway is a rough cash-only estimate using the latest reported annual operating burn; it excludes marketable securities, financing, debt, capex and future changes. Missing or positive operating flow yields no estimate. Market cap uses potentially stale SEC shares, may be wrong for ADRs or multiple share classes. Option inputs are user-supplied; implied moves are approximations for the option expiry, not catalyst-specific forecasts.']
+            yahoo=self.store.data.get('yahoo_profiles',{}).get(t)
+            if not f: lines[:9]=[t+' / COMPANY RESEARCH','Fetch SEC financials to load cash, cash flow and shares outstanding.','']
+            if not m:
+                start=lines.index('MARKET SNAPSHOT')
+                del lines[start:lines.index('NOTES')]
+            if yahoo:
+                lines[1:1]=['Yahoo share price: '+fmt(yahoo['price'])+' '+str(yahoo['currency']),
+                            'Yahoo market cap: '+fmt(yahoo['market_cap'])+' '+str(yahoo['currency']),
+                            'Retrieved: '+yahoo['asof']]
+            for ident,q in self.store.data['straddles'].items():
+                if q.get('ticker')==t:
+                    lines.append(f"Option expiry {q['expiry']} · strike {q['strike']:g} · "
+                                 f"{50*(q['bid']+q['ask'])/q['spot']:.1f}% expiry-level move · {q.get('source','Manual')} · {q['stamp']}")
             text.configure(state='normal'); text.delete('1.0','end'); text.insert('1.0','\n'.join(lines)); text.configure(state='disabled')
         def fetch():
-            t=ticker.get().strip().upper(); email=self.store.data['settings']['email']
+            t=ticker.get().strip().upper(); email=self.sec_contact(w)
+            if not email: return
             def task():
                 client=src.Client(email); mapping=src.sec_tickers(client)
                 if t not in mapping: raise ValueError('Ticker not found in SEC mapping')
@@ -100,6 +145,36 @@ class ResearchUI:
             def done(data): self.store.data['financials'][t]=data; self.store.save(); render()
             self.research_job(w,load,status,task,done)
         load.configure(command=fetch)
+        yahoo_button=ttk.Button(bar,text='Fetch Yahoo price & history')
+        yahoo_button.pack(side='left',padx=4)
+        def fetch_yahoo():
+            symbol=ticker.get().strip().upper()
+            def task():
+                stock=providers.yahoo_stock(symbol)
+                history=stock.history(period='1y',auto_adjust=False)
+                closes={d.date().isoformat():float(v) for d,v in history['Close'].dropna().items() if v>0}
+                if not closes: raise ValueError('No closing prices returned.')
+                info=stock.fast_info
+                profile=dict(price=next(reversed(closes.values())),currency='',market_cap=None,asof=src.stamp())
+                for field,attr in [('price','last_price'),('currency','currency'),('market_cap','market_cap')]:
+                    try:
+                        value=getattr(info,attr)
+                        if value is not None: profile[field]=value if field=='currency' else providers.number(value) or profile[field]
+                    except Exception:
+                        continue
+                return profile,closes
+            def done(result):
+                profile,closes=result
+                self.store.data['yahoo_profiles'][symbol]=profile
+                stored=self.store.data['prices'].setdefault(symbol,{})
+                for day,value in closes.items():
+                    if day<src.today().isoformat(): stored.setdefault(day,value)
+                self.store.save()
+                render()
+                self.render()
+            self.research_job(w,yahoo_button,status,task,done)
+        yahoo_button.configure(command=fetch_yahoo)
+        self.yahoo_setup(p,w,status)
         def import_market():
             path=filedialog.askopenfilename(parent=w,filetypes=[('CSV','*.csv')]);
             if not path: return
@@ -112,8 +187,8 @@ class ResearchUI:
     def changes_window(self):
         w,p=self.research_window('Catalyst changes')
         ttk.Label(p,text='Changes observed after successful refreshes. Disappearance is not confirmation of cancellation or completion.').pack(anchor='w',pady=(0,10))
-        t=self.research_table(p,('time','ticker','type','old','new','title'),('Observed','Ticker','Change','Previous date','New date','Event'),(175,80,145,125,135,310))
-        for i,x in enumerate(reversed(self.store.data['changes'])): t.insert('','end',values=(x['time'],x['ticker'],x['type'],x['old'],x['new'],x['title']),tags=('odd',) if i%2 else ())
+        t=self.research_table(p,('time','ticker','type','old','new','title','source'),('Observed','Ticker','Change','Previous date','New date','Event','Source'),(160,65,125,105,105,240,200))
+        for i,x in enumerate(reversed(self.store.data['changes'])): t.insert('','end',values=(x['time'],x['ticker'],x['type'],x['old'],x['new'],x['title'],x.get('source','—')),tags=('odd',) if i%2 else ())
         def seen(): self.store.data['seen_changes']=len(self.store.data['changes']); self.store.save(); self.render(); w.destroy()
         ttk.Button(p,text='Mark all changes seen',command=seen,style='Accent.TButton').pack(anchor='e',pady=10)
         if not self.store.data['changes']: ttk.Label(p,text='No changes recorded yet. Subsequent successful refreshes establish comparisons.').pack(anchor='w')
@@ -122,16 +197,16 @@ class ResearchUI:
         w,p=self.research_window('Catalyst archive & event study','1150x750')
         ttk.Label(p,text='Archived schedules are not actual results dates. Record an actual announcement date and source to calculate historical returns.').pack(anchor='w',pady=(0,8))
         bar=ttk.Frame(p); bar.pack(fill='x',pady=(0,8)); status=tk.StringVar(); search=tk.StringVar(); ttk.Entry(bar,textvariable=search,width=30).pack(side='left')
-        tree=self.research_table(p,('ticker','timing','state','actual','r1','r5','title'),('Ticker','Last schedule','Snapshot','Actual date','Next close','5th close','Event'),(75,130,110,115,105,105,450))
+        tree=self.research_table(p,('ticker','timing','state','actual','forecast','r1','r5','title'),('Ticker','Last schedule','Snapshot','Actual date','Pre-event estimate','Reaction close','5th close','Event'),(75,130,110,115,190,105,105,450))
         records={}
         def render(*_):
             tree.delete(*tree.get_children()); records.clear(); data=self.store.data; query=search.get().lower().strip()
             for ident,h in sorted(data['history'].items(),key=lambda x:x[1]['event']['start'],reverse=True):
                 e=h['event']; a=data['actual'].get(ident,{})
                 if query not in (e['ticker']+' '+e['title']+' '+e['kind']).lower(): continue
-                ret=r.event_returns(data['prices'],e['ticker'],a['date']) if a else None; i=str(len(records)); records[i]=ident
-                tree.insert('','end',iid=i,values=(e['ticker'],e['timing'],'Last returned' if h['active'] else 'Archived',a.get('date','—'),fmt(ret.get('r1'),'%') if ret else '—',fmt(ret.get('r5'),'%') if ret else '—',e['title']),tags=('odd',) if len(records)%2 else ())
-            status.set(f'{len(records)} archived events • returns compare pre-event close with strictly subsequent closes (not causal or executable returns).')
+                ret=r.event_returns(data['prices'],e['ticker'],a['date'],a.get('session','unknown')) if a else None; i=str(len(records)); records[i]=ident
+                tree.insert('','end',iid=i,values=(e['ticker'],e['timing'],'Last returned' if h['active'] else 'Archived',a.get('date','—'),forecast_label(self.store.data,ident,a),fmt(ret.get('r1'),'%') if ret else '—',fmt(ret.get('r5'),'%') if ret else '—',e['title']),tags=('odd',) if len(records)%2 else ())
+            status.set(f'{len(records)} archived events • daily close windows follow the recorded session; unknown timing spans the date (not causal or executable returns).')
         def import_prices():
             path=filedialog.askopenfilename(parent=w,filetypes=[('CSV','*.csv')]);
             if not path: return
@@ -151,16 +226,20 @@ class ResearchUI:
             except ValueError as ex: messagebox.showerror('Invalid date',str(ex),parent=w); return
             url=simpledialog.askstring('Actual source','Primary announcement URL:',initialvalue=old.get('source',''),parent=w)
             if not url or not url.startswith(('https://','http://')): return
-            self.store.data['actual'][ident]={'date':date,'source':url}; self.store.save(); render(); self.render()
+            session=simpledialog.askstring('Announcement session','Exchange-local session: premarket, intraday, afterhours or unknown',initialvalue=old.get('session','unknown'),parent=w)
+            if session is None: return
+            session=session.strip().lower()
+            if session not in ('premarket','intraday','afterhours','unknown'): return messagebox.showerror('Invalid session','Choose one of the four session names.',parent=w)
+            self.store.data['actual'][ident]={'date':date,'source':url,'session':session}; self.store.save(); render(); self.render()
         def export_archive():
             path=filedialog.asksaveasfilename(parent=w,defaultextension='.csv',initialfile='catalyst_history.csv');
             if not path: return
             try:
                 with open(path,'w',encoding='utf-8-sig',newline='') as f:
-                    writer=csv.writer(f); writer.writerow(['ticker','event','schedule','first_seen','last_seen','active','actual_date','actual_source','pre_close_date','next_close_date','next_close_return_pct','fifth_close_date','fifth_close_return_pct','source'])
+                    writer=csv.writer(f); writer.writerow(['ticker','event','schedule','first_seen','last_seen','active','actual_date','actual_source','pre_close_date','next_close_date','next_close_return_pct','fifth_close_date','fifth_close_return_pct','source','session','pre_event_estimate'])
                     for ident,h in self.store.data['history'].items():
-                        e=h['event']; a=self.store.data['actual'].get(ident,{}); ret=(r.event_returns(self.store.data['prices'],e['ticker'],a['date']) or {}) if a else {}
-                        row=[e['ticker'],e['title'],e['timing'],h['first_seen'],h['last_seen'],h['active'],a.get('date'),a.get('source'),ret.get('pre'),ret.get('first'),ret.get('r1'),ret.get('fifth'),ret.get('r5'),e['url']]; writer.writerow(["'"+x if isinstance(x,str) and x.startswith(('=','+','-','@','\t','\r')) else x for x in row])
+                        e=h['event']; a=self.store.data['actual'].get(ident,{}); ret=(r.event_returns(self.store.data['prices'],e['ticker'],a['date'],a.get('session','unknown')) or {}) if a else {}
+                        row=[e['ticker'],e['title'],e['timing'],h['first_seen'],h['last_seen'],h['active'],a.get('date'),a.get('source'),ret.get('pre'),ret.get('first'),ret.get('r1'),ret.get('fifth'),ret.get('r5'),e['url'],a.get('session','unknown'),forecast_label(self.store.data,ident,a)]; writer.writerow(["'"+x if isinstance(x,str) and x.startswith(('=','+','-','@','\t','\r')) else x for x in row])
                 status.set('Archive exported.')
             except Exception as e: messagebox.showerror('Export failed',str(e),parent=w)
         def view():

@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.venv/
+.dev-data/
+data.json
+ibkr_market.csv

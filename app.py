@@ -4,6 +4,8 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
 import sources as src
+import providers
+import option_data
 import research as research
 from research_ui import ResearchUI
 
@@ -65,7 +67,7 @@ def data_dir():
 class Store:
     def __init__(self,folder):
         self.folder=Path(folder); self.folder.mkdir(parents=True,exist_ok=True); self.path=self.folder/'data.json'
-        self.data={'watchlist':parse_watchlist(STARTER),'events':{},'manual':{},'review':{},'status':{},'history':{},'changes':[],'seen_changes':0,'directory':[],'financials':{},'market':{},'prices':{},'actual':{},'ir_feeds':{},'settings':{'email':'','days':180,'auto':False,'ct':True,'fda':True,'sec':False,'filings':8}}
+        self.data={'watchlist':parse_watchlist(STARTER),'events':{},'manual':{},'review':{},'status':{},'history':{},'changes':[],'seen_changes':0,'directory':[],'financials':{},'market':{},'prices':{},'actual':{},'forecasts':{},'straddles':{},'yahoo_profiles':{},'confirmed':{},'ir_feeds':{},'settings':{'provider':'Yahoo Finance','ib_port':7497,'email':'','days':180,'auto':False,'ct':True,'fda':True,'sec':False,'filings':8}}
         self.load_error=''
         if self.path.exists():
             try:
@@ -147,12 +149,16 @@ class App(ResearchUI):
         for var,values,width in [(self.kind,['All types']+KINDS,18),(self.phase,['All phases','Phase 1','Phase 2','Phase 3','Phase 4','Unspecified'],10),(self.review,['All evidence','Needs review','Reviewed','Registry','Official','Manual','Dismissed'],11),(self.window,['30','60','90','180','365','730'],6)]:
             box=ttk.Combobox(filters,textvariable=var,values=values,width=width,state='readonly'); box.pack(side='left',padx=3); box.bind('<<ComboboxSelected>>',lambda _:self.render())
         ttk.Label(filters,text='days').pack(side='left'); filter2=ttk.Frame(main); filter2.pack(fill='x',pady=(0,5)); ttk.Checkbutton(filter2,text='Show unmapped FDA meetings',variable=self.unmapped,command=self.render).pack(side='left',padx=5); ttk.Checkbutton(filter2,text='Include past cached / manual events',variable=self.past,command=self.render).pack(side='left',padx=4)
+        self.hist_only=tk.BooleanVar()
+        ttk.Checkbutton(filter2,text='Historical estimates only',variable=self.hist_only,command=self.render).pack(side='left')
+        ttk.Button(toolbar,text='Option quote',command=self.option_quote).pack(side='left')
+        ttk.Button(toolbar,text='Verify date',command=self.verify_date).pack(side='left')
         warning=ttk.Label(main,text='Registry completion is not a results release. Disclosure candidates and sponsor mappings require review.',foreground='#52667c',wraplength=820); warning.pack(side='bottom',anchor='w',pady=(5,0))
         footer=ttk.Frame(main); footer.pack(side='bottom',fill='x',pady=(6,0)); self.status=ttk.Label(footer,text='Ready. Refresh sources to retrieve live events.'); self.status.pack(side='left',fill='x',expand=True); self.bar=ttk.Progressbar(footer,length=130,mode='determinate'); self.bar.pack(side='right')
         pan=ttk.Panedwindow(main,orient='vertical'); pan.pack(fill='both',expand=True)
         table=ttk.Frame(pan); pan.add(table,weight=4)
         self.columns=('timing','ticker','kind','phase','confidence','impact','title','company','source'); self.tree=ttk.Treeview(table,columns=self.columns,show='headings',selectmode='browse'); self.tree.grid(row=0,column=0,sticky='nsew'); table.rowconfigure(0,weight=1); table.columnconfigure(0,weight=1)
-        for col,label,width in zip(self.columns,['Date / window','Ticker','Catalyst','Phase','Evidence / status','Est. price impact','Event / asset','Company','Source'],[112,66,185,75,210,145,300,180,130]):
+        for col,label,width in zip(self.columns,['Date / window','Ticker','Catalyst','Phase','Evidence / status','Est. price impact','Event / asset','Company','Source'],[215,66,185,75,210,195,300,180,130]):
             self.tree.heading(col,text=label,command=lambda c=col:self.sort(c)); self.tree.column(col,width=width,minwidth=45,stretch=col=='title')
         sy=ttk.Scrollbar(table,orient='vertical',command=self.tree.yview); sy.grid(row=0,column=1,sticky='ns'); sx=ttk.Scrollbar(table,orient='horizontal',command=self.tree.xview); sx.grid(row=1,column=0,sticky='ew'); self.tree.configure(yscrollcommand=sy.set,xscrollcommand=sx.set,displaycolumns=self.columns[:7]); self.tree.tag_configure('odd',background='#f4f7fb'); self.tree.bind('<<TreeviewSelect>>',lambda _:self.details()); self.tree.bind('<Double-1>',lambda _:self.open_source())
         detail=ttk.Frame(pan,padding=(0,9)); pan.add(detail,weight=2); actions=ttk.Frame(detail); actions.pack(fill='x'); self.detail_title=ttk.Label(actions,text='Select an event to inspect the source',font=('Segoe UI',12,'bold')); self.detail_title.pack(anchor='w',pady=(0,6)); actionbar=ttk.Frame(detail); actionbar.pack(fill='x')
@@ -165,7 +171,22 @@ class App(ResearchUI):
     def render(self):
         prior=self.selected(); today=src.today().isoformat(); end=(src.today()+dt.timedelta(days=int(self.window.get()))).isoformat(); search=self.search.get().lower().split(); kind=self.kind.get(); phase=self.phase.get(); mode=self.review.get(); review=self.store.data['review']; events=[]
         history = research.impact_history(self.store.data)
+        new_snapshots = False
         for e in self.store.all_events():
+            impact=research.price_impact(e,history)
+            ident=e['id']
+            quote=self.store.data['straddles'].get(ident)
+            if (impact['impact']=='Insufficient history' and quote and quote['ticker']==e['ticker']
+                    and quote['expiry']>=max(today,e['end']) and e['end']>=today):
+                magnitude=50*(quote['bid']+quote['ask'])/quote['spot']
+                impact=dict(impact=f'{magnitude:.1f}% to expiry',impact_pct=magnitude,
+                            impact_basis=f"Saved {quote.get('source','manual')} ATM straddle midpoint divided by spot. "
+                            f"Covers all price movement through {quote['expiry']}. Quote: {quote['stamp']}. "
+                            +impact['impact_basis'])
+            if e['start']>today and ident not in self.store.data['actual'] and ident not in self.store.data['forecasts'] and impact['impact_pct'] is not None:
+                self.store.data['forecasts'][ident]=dict(impact,asof=today)
+                new_snapshots=True
+            if self.hist_only.get() and 'historical' not in impact['impact']: continue
             state=review.get(e['id'],''); conf=e['confidence']; hay=' '.join(str(e.get(k,'')) for k in ('ticker','company','title','evidence','kind','phase')).lower()
             if e['start']>end or (not self.past.get() and e['end']<today): continue
             if not self.unmapped.get() and e['ticker']=='—': continue
@@ -177,20 +198,117 @@ class App(ResearchUI):
             if mode=='Reviewed' and state!='Reviewed': continue
             if mode=='Needs review' and (state or not ('review' in conf.lower() or 'verify' in conf.lower())): continue
             if mode in ('Registry','Official','Manual') and not conf.startswith(mode): continue
-            events.append(dict(e, **research.price_impact(e, history)))
+            schedule = ('Registry milestone' if e['kind']=='Trial primary completion' else
+                        'Guidance window' if e['start']!=e['end'] else
+                        'Company-confirmed' if self.store.data['confirmed'].get(ident,{}).get('date')==e['start'] else
+                        'Official date' if conf.startswith('Official') else 'Exact date · verify')
+            events.append(dict(e, **impact, schedule=schedule, option=self.quote_summary(e)))
+        if new_snapshots: self.store.save()
         events.sort(key=lambda e:((e['impact_pct'] if e['impact_pct'] is not None else -1) if self.sort_col == 'impact' else str(e.get(self.sort_col,'')).lower(),e['ticker'],e['title']),reverse=self.reverse); self.visible=events; self.index={}
         self.tree.delete(*self.tree.get_children())
         for i,e in enumerate(events):
-            key=str(i); self.index[key]=e; state=review.get(e['id'],''); values=[e[x] for x in self.columns]; values[4]=state+' | '+e['confidence'] if state else e['confidence']; self.tree.insert('','end',iid=key,values=values,tags=('odd',) if i%2 else ())
+            key=str(i); self.index[key]=e; state=review.get(e['id'],''); values=[e[x] for x in self.columns]; values[0]=e['timing']+' · '+e['schedule']; values[4]=state+' | '+e['confidence'] if state else e['confidence']; self.tree.insert('','end',iid=key,values=values,tags=('odd',) if i%2 else ())
             if prior and prior['id']==e['id']: self.tree.selection_set(key)
         for label,value in zip(self.metric_labels,[len(events),len(self.store.data['watchlist']),sum('PDUFA' in e['kind'] or 'advisory' in e['kind'] or 'NDA/BLA' in e['kind'] for e in events),max(0,len(self.store.data['changes'])-self.store.data['seen_changes'])]): label.configure(text=str(value))
         self.change_btn.configure(text=f"Catalyst changes ({max(0,len(self.store.data['changes'])-self.store.data['seen_changes'])})")
         self.details()
     def details(self):
         e=self.selected(); self.detail.configure(state='normal'); self.detail.delete('1.0','end'); self.detail_title.configure(text=(e['ticker']+'  |  '+e['kind']) if e else 'Select an event to inspect the source')
-        if e: self.detail.insert('1.0',f"{e['title']}\n{e['company']}  •  {e['timing']}  •  {e['confidence']}\nEstimated price impact: {e['impact']}  •  {e['impact_basis']}\nDate bounds: {e['start']} to {e['end']}  |  Retrieved: {e['checked']}\nSource: {e['url']}\n\n{e['evidence']}")
+        if e: self.detail.insert('1.0',f"{e['title']}\n{e['company']}  •  {e['timing']}  •  {e['confidence']}\nSchedule: {e['schedule']} {self.store.data['confirmed'].get(e['id'],{}).get('url','') if e['schedule']=='Company-confirmed' else ''}\nOptions: {e['option']}\nEstimated price impact: {e['impact']}  •  {e['impact_basis']}\nDate bounds: {e['start']} to {e['end']}  |  Retrieved: {e['checked']}\nSource: {e['url']}\n\n{e['evidence']}")
         elif not self.visible: self.detail.insert('1.0','No events match the current filters. Refresh public sources, broaden filters, enable unmapped FDA notices, or add a catalyst manually. No sample events are presented as live data.')
         self.detail.configure(state='disabled')
+    def verify_date(self):
+        e=self.selected()
+        if not e or e['start']!=e['end'] or e['kind']=='Trial primary completion':
+            return messagebox.showinfo('Verify date','Select an exact public announcement date.')
+        url=simpledialog.askstring('Verify company schedule','Company announcement URL confirming '+e['timing'])
+        if not url: return
+        if not url.startswith(('https://','http://')): return messagebox.showerror('Source','Enter a web URL.')
+        self.store.data['confirmed'][e['id']]=dict(date=e['start'],url=url)
+        self.store.save()
+        self.render()
+
+    def option_quote(self):
+        e=self.selected()
+        if not e or e['ticker']=='—': return messagebox.showinfo('Option quote','Select a mapped catalyst.')
+        w,p=self.research_window('Option quote · '+e['ticker'],'740x460')
+        ttk.Label(p,text='Fetch the nearest-strike call and put at the first expiry strictly after '+e['end']+'.').pack(anchor='w')
+        provider=self.store.data['settings']['provider']
+        ttk.Label(p,text='Source: '+provider+' (change in Settings)').pack(anchor='w')
+        auth=ttk.Frame(p)
+        if provider=='Tradier': auth.pack(anchor='w')
+        env=tk.StringVar(value=getattr(self,'quote_env','Sandbox'))
+        ttk.Combobox(auth,textvariable=env,values=('Sandbox','Production'),state='readonly').pack(anchor='w',pady=8)
+        ttk.Label(auth,text='Tradier API token for the selected environment (kept in memory for this session)').pack(anchor='w')
+        credentials=getattr(self,'quote_tokens',{})
+        token=tk.StringVar()
+        def select_token(*_):
+            key='TRADIER_SANDBOX_TOKEN' if env.get()=='Sandbox' else 'TRADIER_TOKEN'
+            token.set(credentials.get(env.get(),os.getenv(key,'')))
+        env.trace_add('write',select_token)
+        select_token()
+        ttk.Entry(auth,textvariable=token,show='*',width=52).pack(anchor='w',pady=6)
+        status=tk.StringVar()
+        if provider=='Yahoo Finance': self.yahoo_setup(p,w,status)
+        preview=tk.StringVar(value=self.quote_summary(e))
+        def fetch():
+            secret=token.get().strip()
+            if provider=='Tradier' and not secret:
+                status.set('Enter your Tradier API token to fetch quotes.')
+                return
+            mode=env.get()
+            def done(q):
+                credentials[mode]=secret
+                self.quote_tokens=credentials
+                self.quote_env=mode
+                self.store.data['straddles'][e['id']]=q
+                self.store.save()
+                self.render()
+                preview.set(self.quote_summary(e))
+            def lookup():
+                if provider=='Yahoo Finance': return providers.yahoo_quote(e['ticker'],e['end'])
+                if provider=='IBKR': return providers.ibkr_quote(e['ticker'],e['end'],self.store.data['settings']['ib_port'])
+                return option_data.lookup(e['ticker'],e['end'],secret,mode=='Sandbox')
+            self.research_job(w,button,status,lookup,done)
+        button=ttk.Button(p,text='Fetch online quote',command=fetch,style='Accent.TButton')
+        button.pack(anchor='w',pady=6)
+        ttk.Label(p,textvariable=status,wraplength=650).pack(anchor='w')
+        ttk.Label(p,textvariable=preview,wraplength=650).pack(anchor='w',pady=12)
+        ttk.Button(p,text='Enter manually',command=lambda:(w.destroy(),self.manual_option(e))).pack(anchor='w')
+
+    def manual_option(self,e):
+        raw=simpledialog.askstring('ATM straddle · '+e['ticker'],
+            'Enter a manually observed ATM call and put with the same strike and expiry.\n'
+            'Expiry YYYY-MM-DD, quote time ISO with UTC offset, spot, strike, call bid, call ask, put bid, put ask')
+        if not raw: return
+        try:
+            expiry,stamp,*legs=[v.strip() for v in raw.split(',')]
+            spot,strike,cb,ca,pb,pa=map(float,legs)
+            if (dt.date.fromisoformat(expiry).isoformat()<e['end'] or
+                dt.datetime.fromisoformat(stamp).utcoffset() is None or
+                dt.datetime.fromisoformat(stamp).date()>dt.date.fromisoformat(expiry) or
+                dt.datetime.fromisoformat(stamp)>dt.datetime.now(dt.timezone.utc) or
+                not all(research.math.isfinite(x) for x in (spot,strike,cb,ca,pb,pa)) or
+                min(spot,strike)<=0 or not (0<=cb<=ca and 0<=pb<=pa)):
+                raise ValueError('Check coverage, timestamp and bid/ask prices.')
+        except ValueError as ex: return messagebox.showerror('Invalid option quote',str(ex))
+        self.store.data['straddles'][e['id']]=dict(expiry=expiry,stamp=stamp,spot=spot,strike=strike,bid=cb+pb,ask=ca+pa,ticker=e['ticker'])
+        self.store.save()
+        self.render()
+
+    def quote_summary(self,e):
+        q=self.store.data['straddles'].get(e['id'])
+        if not q or q['ticker']!=e['ticker']: return 'No saved quote'
+        if q['expiry']<e['end']: return 'Quote expiry no longer covers schedule'
+        legs=q.get("legs")
+        detail=(f" · call {legs['call']['bid']:g}/{legs['call']['ask']:g} · put {legs['put']['bid']:g}/{legs['put']['ask']:g}" if legs else "")
+        for kind,leg in (legs or {}).items():
+            if 'iv' in leg:
+                iv=leg['iv']
+                detail+=f" · {kind} IV {format(iv,'.1%') if iv is not None else '—'}, volume {leg['volume']}, OI {leg['open_interest']}"
+        return (f"{q.get('source','Manual')} · {50*(q['bid']+q['ask'])/q['spot']:.1f}% expiry-level move · expires {q['expiry']} · "
+                f"strike {q['strike']:g} · spot {q['spot']:g} · combined bid/ask {q['bid']:g}/{q['ask']:g} · quoted {q['stamp']}{detail}")
+
     def open_source(self):
         e=self.selected()
         if e and e['url'].startswith(('https://','http://')): webbrowser.open(e['url'])
@@ -211,6 +329,12 @@ class App(ResearchUI):
         ttk.Button(w,text='Save watchlist',command=save,style='Accent.TButton').pack(pady=10)
     def settings(self):
         w=self.modal('Source and refresh settings','740x660'); p=ttk.Frame(w,padding=18); p.pack(fill='both',expand=True); s=self.store.data['settings']; vals={}
+        ttk.Label(p,text='Stock and option quote provider').pack(anchor='w')
+        vals['provider']=tk.StringVar(value=s['provider'])
+        ttk.Combobox(p,textvariable=vals['provider'],values=('Yahoo Finance','IBKR','Tradier'),state='readonly').pack(anchor='w')
+        ttk.Label(p,text='Local IBKR socket port').pack(anchor='w')
+        vals['ib_port']=tk.StringVar(value=str(s['ib_port']))
+        ttk.Entry(p,textvariable=vals['ib_port'],width=8).pack(anchor='w')
         for key,label in [('ct','ClinicalTrials.gov — primary completion milestones'),('fda','FDA — advisory committee calendar'),('sec','SEC EDGAR — disclosure candidate extraction (slower)'),('auto','Refresh every 6 hours while this application is open')]:
             v=tk.BooleanVar(value=s[key]); vals[key]=v; ttk.Checkbutton(p,text=label,variable=v).pack(anchor='w',pady=6)
         for key,label in [('email','SEC contact email (required only for SEC access)'),('days','Retrieval horizon in days (30–730)'),('filings','Maximum recent filings per ticker (1–20)')]:
@@ -219,6 +343,8 @@ class App(ResearchUI):
         def save():
             try:
                 d={k:v.get() for k,v in vals.items()}; d['days']=int(d['days']); d['filings']=int(d['filings']); d['email']=d['email'].strip()
+                d['ib_port']=int(d['ib_port'])
+                if not 1<=d['ib_port']<=65535: raise ValueError('Invalid IBKR port.')
                 if not 30<=d['days']<=730 or not 1<=d['filings']<=20: raise ValueError('Values outside permitted ranges.')
                 if d['sec'] and ('@' not in d['email'] or any(c.isspace() for c in d['email'])): raise ValueError('Enter a valid SEC contact email.')
                 self.store.data['settings']=d; self.store.save(); self.window.set(str(d['days'])); self.render(); w.destroy()
@@ -255,7 +381,7 @@ class App(ResearchUI):
         if not self.visible: messagebox.showinfo('Export','There are no visible events to export.'); return
         path=filedialog.asksaveasfilename(defaultextension='.csv',filetypes=[('CSV','*.csv')],initialfile='biocatalyst_events.csv')
         if not path: return
-        cols=['ticker','company','kind','title','phase','timing','start','end','confidence','review','source','url','evidence','checked','impact','impact_pct','impact_basis']
+        cols=['ticker','company','kind','title','phase','timing','start','end','confidence','review','source','url','evidence','checked','impact','impact_pct','impact_basis','schedule','option']
         try:
             with open(path,'w',encoding='utf-8-sig',newline='') as f:
                 writer=csv.DictWriter(f,fieldnames=cols,extrasaction='ignore'); writer.writeheader()
@@ -271,6 +397,7 @@ class App(ResearchUI):
         if s['sec']: jobs.extend(('SEC:'+c['ticker'],c) for c in companies)
         feeds=dict(self.store.data['ir_feeds']); jobs.extend(('IR:'+c['ticker'],c) for c in companies if c['ticker'] in feeds)
         if not jobs: messagebox.showinfo('Refresh','Enable at least one source in Settings.'); return
+        self.alert_start=len(self.store.data['changes'])
         self.running=True; self.cancel.clear(); self.progress_total=len(jobs); self.progress_done=0; self.bar.configure(maximum=len(jobs),value=0); self.refresh_btn.configure(state='disabled'); self.stop_btn.configure(state='normal'); self.watch_btn.configure(state='disabled'); self.discovery_btn.configure(state='disabled'); self.ir_btn.configure(state='disabled'); self.settings_btn.configure(state='disabled'); self.last_auto=dt.datetime.now()
         def worker():
             client=src.Client(s['email']); end=src.today()+dt.timedelta(days=s['days']); mapping=None; mapping_error=None; errors=0
@@ -306,6 +433,11 @@ class App(ResearchUI):
                     self.progress_done+=1; self.bar.configure(value=self.progress_done); self.render()
                 elif tag=='done':
                     self.running=False; self.refresh_btn.configure(state='normal'); self.stop_btn.configure(state='disabled'); self.watch_btn.configure(state='normal'); self.discovery_btn.configure(state='normal'); self.ir_btn.configure(state='normal'); self.settings_btn.configure(state='normal'); self.status.configure(text=f"{'Stopped' if msg[2] else 'Refresh finished'} · {self.progress_done}/{self.progress_total} source jobs · {msg[1]} failed. See Source health.")
+                    watched={c['ticker'] for c in self.store.data['watchlist']}
+                    alerts=[x for x in self.store.data['changes'][self.alert_start:] if x['type']=='Date changed' and x['ticker'] in watched]
+                    if alerts:
+                        lines=[f"{x['ticker']} · {x['title']}\n{x['old']} → {x['new']}\n{x.get('source','')}" for x in alerts[:5]]
+                        messagebox.showinfo(f'{len(alerts)} watchlist schedule changes','\n\n'.join(lines)+'\n\nSee Catalyst changes for all records.',parent=self.root)
         except queue.Empty: pass
         self.poll_id=self.root.after(120,self.poll)
     def auto_tick(self):

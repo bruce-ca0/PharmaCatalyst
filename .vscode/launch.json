@@ -1,0 +1,8 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {"name": "BioCatalyst: Run Desktop", "type": "debugpy", "request": "launch", "program": "${workspaceFolder}/app.py", "cwd": "${workspaceFolder}", "console": "integratedTerminal"},
+    {"name": "BioCatalyst: Run Tests", "type": "debugpy", "request": "launch", "program": "${workspaceFolder}/tests.py", "cwd": "${workspaceFolder}", "console": "integratedTerminal"},
+    {"name": "BioCatalyst: Dev sandbox", "type": "debugpy", "request": "launch", "program": "${workspaceFolder}/app.py", "cwd": "${workspaceFolder}", "env": {"BIOCATALYST_HOME": "${workspaceFolder}/.dev-data"}, "console": "integratedTerminal"}
+  ]
+}

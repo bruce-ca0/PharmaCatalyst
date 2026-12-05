@@ -6,7 +6,7 @@ Windows-first desktop application for researching upcoming clinical and regulato
 
 1. Extract the ZIP into a regular project folder (not inside the ZIP).
 2. Install Python 3.10+ from https://www.python.org/downloads/windows/ with Tcl/Tk and the Python launcher enabled.
-3. Double-click `Launch_BioCatalyst.bat` or run `py -3 app.py` in the folder.
+3. Double-click `BioCatalyst.pyw` for a console-free launch. For Start menu access, keep the extracted folder in a permanent location and double-click `Install Start Menu Shortcut.pyw` once. Rerun it if you move the folder.
 4. In Settings, enter a contact email for SEC requests. Enable SEC EDGAR if you want filing-derived PDUFA/readout/submission/conference candidates. ClinicalTrials.gov and FDA are enabled by default.
 5. Click Refresh sources. Start with a small watchlist: sources are paced and a large SEC scan can take a long time. Click Stop to cancel between requests.
 
@@ -76,3 +76,21 @@ Default storage: `%LOCALAPPDATA%\BioCatalyst\data.json` (Windows), `~/.biocataly
 Source documentation: [ClinicalTrials.gov API](https://clinicaltrials.gov/data-api/api), [FDA advisory committee calendar](https://www.fda.gov/advisory-committees/advisory-committee-calendar), [SEC EDGAR APIs](https://www.sec.gov/search-filings/edgar-application-programming-interfaces), [SEC developer resources](https://www.sec.gov/about/developer-resources).
 
 Research software only. Review original announcements and later disclosures before using catalyst information. No trading recommendations or execution.
+
+### Catalyst estimates and outcomes
+
+Select an event for its comparable dates, source URLs, signed returns and close dates. Historical estimates require three distinct earlier dates for the same ticker and event type. Sparse histories show Insufficient history or the saved straddle’s expiry-level move. Previous preset forecasts remain labeled in the archive. In the archive, import daily closes and record the actual release date and exchange-local session. Premarket and intraday use the previous close through that day's close; intraday includes trading before the news. Afterhours uses that day's close through the next observed close. Unknown timing uses closes strictly before and after the date. Missing announcement-day prices fall back to the wider window.
+
+The first estimate observed for a future mapped event is saved locally. The archive and archive export show it beside the realized return, provided the estimate predates the actual announcement. Existing past events have no retrospective forecast.
+
+Option quote accepts manually observed same-strike call and put quotes; choose the strike closest to spot. Example input format: 2027-03-19, 2026-12-04T15:45:00-05:00, 50, 50, 2.10, 2.30, 1.90, 2.10. The details show the sum of the two midpoints divided by spot, covering the whole expiry. Quotes update when re-entered.
+
+Verify date records a company source for the selected exact date. Schedule changes on watched tickers appear after refresh; matching normalized titles, type and date transitions on the same day share one alert. Different source titles can produce separate alerts.
+
+### Fetching online option quotes
+Select a future mapped catalyst, open Option quote, choose the Tradier environment matching your token and click Fetch online quote. Obtain a token from your Tradier account's API settings. Sandbox data is delayed. The app remembers successful credentials in memory for the current session; it can also read TRADIER_SANDBOX_TOKEN or TRADIER_TOKEN. It selects the first expiry strictly after the window to allow for an after-close announcement, then finds the nearest common standard strike. The quote time is the oldest available side timestamp across the four prices when all four are supplied. Closed markets may show older quotes. Saved quotes are snapshots; click Fetch online quote again to update. Manual entry is available in the same dialog.
+
+### Market-data providers
+Click Install Yahoo support in the quote or company window to install yfinance for the running interpreter, or run Install_Quote_Providers.bat once on Windows (or install yfinance and ib_async in the Python environment running the app). Settings selects the default provider for the Option quote window. Yahoo Finance uses yfinance for personal research and requires no key. Use Company research → Fetch Yahoo price & history to retrieve price, capitalization and up to one year of closing prices; existing imported closes take priority. The quote panel includes Yahoo IV, volume and open interest when supplied.
+
+For IBKR, start TWS or IB Gateway, enable the read-only socket API and enter its port in Settings (default 7497). The app connects to localhost with client ID 83. Market data permissions apply. Tradier and manual entry are also available. Quote retrieval time and exchange quote time can differ.
